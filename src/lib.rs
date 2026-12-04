@@ -3,12 +3,30 @@ use rpi_plugin_sdk::{callbacks::free_string, StbStringRef};
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 const RULES: &str = include_str!("adhd.md");
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static INIT: OnceLock<()> = OnceLock::new();
+/// Each write gets its own temp path: `/adhd off` and `/adhd on` can overlap
+/// inside one process, and a shared `config.json.<pid>.tmp` made the second
+/// rename fail with ENOENT or tear the file.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path(parent: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(
+        "config.json.{}.{}.{}.tmp",
+        std::process::id(),
+        nanos,
+        seq
+    ))
+}
 
 fn agent_dir(home: &Path, agent_dir: Option<&OsStr>) -> PathBuf {
     agent_dir
@@ -76,7 +94,7 @@ fn save_enabled(path: &Path, enabled: bool) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config has no parent"))?;
     std::fs::create_dir_all(parent)?;
-    let temp = parent.join(format!("config.json.{}.tmp", std::process::id()));
+    let temp = temp_path(parent);
     let mut file = std::fs::File::create(&temp)?;
     serde_json::to_writer_pretty(&mut file, &config)?;
     file.write_all(b"\n")?;
@@ -220,6 +238,30 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overlapping_saves_all_succeed() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = temp_dir("concurrent");
+        let path = dir.join("rpi-ihaveadhd.json");
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                save_enabled(&path, i % 2 == 0)
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        assert!(matches!(file_enabled(&path), Some(true) | Some(false)));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
